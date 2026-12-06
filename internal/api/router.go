@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -99,7 +100,6 @@ func (s *Server) enqueueSubmission(ctx context.Context, req SubmissionRequest) (
 	if err != nil {
 		return nil, false, err
 	}
-	publicID := util.SHA1Hex(jobID)
 
 	payloadRef := ""
 	payloadDigest := ""
@@ -133,6 +133,16 @@ func (s *Server) enqueueSubmission(ctx context.Context, req SubmissionRequest) (
 			"category", category,
 		)
 		return active, true, nil
+	}
+
+	if infoHash == "" && req.SourceType == store.SourceTypeTorrent && payloadRef != "" {
+		if data, err := os.ReadFile(payloadRef); err == nil {
+			infoHash = torrentInfoHash(data)
+		}
+	}
+	publicID, err := s.publicIDFor(ctx, req.SourceType, infoHash, jobID)
+	if err != nil {
+		return nil, false, err
 	}
 
 	stagingPath := s.layout.StagingPathForJob(jobID)
@@ -190,7 +200,28 @@ func (s *Server) enqueueSubmission(ctx context.Context, req SubmissionRequest) (
 	return job, false, nil
 }
 
+// publicIDFor picks the ID reported to the arr app ("hash" for qBittorrent).
+// qBittorrent clients such as Sonarr, Radarr and Lidarr compute the info-hash
+// of the magnet link or .torrent file themselves and later look the download
+// up by it, so torrents report their real v1 info-hash. That lets the arr app
+// link the queue item to its grab history (failed-download handling,
+// blocklisting). Without a v1 hash, or while an older job record still holds
+// the hash, a random ID is used as before.
+func (s *Server) publicIDFor(ctx context.Context, sourceType store.SourceType, infoHash, jobID string) (string, error) {
+	if sourceType == store.SourceTypeTorrent && len(infoHash) == 40 {
+		existing, err := s.store.GetJobByPublicID(ctx, infoHash)
+		if err != nil {
+			return "", err
+		}
+		if existing == nil {
+			return infoHash, nil
+		}
+	}
+	return util.SHA1Hex(jobID), nil
+}
+
 func (s *Server) markRemovePending(ctx context.Context, publicID string) error {
+	publicID = strings.ToLower(strings.TrimSpace(publicID))
 	job, err := s.store.GetJobByPublicID(ctx, publicID)
 	if err != nil {
 		return err
@@ -374,7 +405,7 @@ func filterJobsByPublicIDs(jobs []*store.Job, hashes []string) []*store.Job {
 	}
 	set := map[string]struct{}{}
 	for _, hash := range hashes {
-		set[hash] = struct{}{}
+		set[strings.ToLower(strings.TrimSpace(hash))] = struct{}{}
 	}
 	filtered := make([]*store.Job, 0, len(jobs))
 	for _, job := range jobs {

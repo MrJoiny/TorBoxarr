@@ -3,6 +3,8 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -291,6 +293,105 @@ func TestQBitAdd_MethodNotAllowed(t *testing.T) {
 
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+func (env *testEnv) qbitTorrentFileAdd(t *testing.T, sid, filename string, content []byte, category string) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	_ = w.WriteField("category", category)
+	part, err := w.CreateFormFile("torrents", filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write(content)
+	w.Close()
+	return env.qbitRequest(t, "POST", "/api/v2/torrents/add", &buf, w.FormDataContentType(), sid)
+}
+
+func (env *testEnv) qbitInfoHashes(t *testing.T, sid, query string) []string {
+	t.Helper()
+	rec := env.qbitRequest(t, "GET", "/api/v2/torrents/info"+query, nil, "", sid)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("info status = %d", rec.Code)
+	}
+	var torrents []struct {
+		Hash string `json:"hash"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&torrents); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	hashes := make([]string, 0, len(torrents))
+	for _, torrent := range torrents {
+		hashes = append(hashes, torrent.Hash)
+	}
+	return hashes
+}
+
+func TestQBitAdd_MagnetReportsInfoHash(t *testing.T) {
+	env := newTestEnv(t)
+	sid := env.loginQBit(t)
+
+	// Arr apps keep the hash they parsed from the magnet link (often upper case)
+	// and look the download up by it.
+	env.qbitMultipartAdd(t, sid, map[string]string{
+		"urls":     "magnet:?xt=urn:btih:AAAA1111BBBB2222CCCC3333DDDD4444EEEE5555&dn=Some+Album",
+		"category": "music",
+	})
+	const want = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+
+	if got := env.qbitInfoHashes(t, sid, ""); len(got) != 1 || got[0] != want {
+		t.Fatalf("hashes = %v, want [%s]", got, want)
+	}
+	if got := env.qbitInfoHashes(t, sid, "?hashes=AAAA1111BBBB2222CCCC3333DDDD4444EEEE5555"); len(got) != 1 {
+		t.Fatalf("filter by upper-case hash returned %v", got)
+	}
+
+	delForm := url.Values{"hashes": {strings.ToUpper(want)}}
+	env.qbitRequest(t, "POST", "/api/v2/torrents/delete", strings.NewReader(delForm.Encode()), "application/x-www-form-urlencoded", sid)
+	job, _ := env.store.GetJobByPublicID(context.Background(), want)
+	if job == nil || job.State != store.StateRemovePending {
+		t.Fatalf("job after delete = %+v, want state %q", job, store.StateRemovePending)
+	}
+}
+
+func TestQBitAdd_TorrentFileReportsInfoHash(t *testing.T) {
+	env := newTestEnv(t)
+	sid := env.loginQBit(t)
+
+	info := "d6:lengthi12345e4:name9:album.zip12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae"
+	torrent := "d8:announce15:http://tracker/4:info" + info + "e"
+	sum := sha1.Sum([]byte(info))
+	want := hex.EncodeToString(sum[:])
+
+	rec := env.qbitTorrentFileAdd(t, sid, "album.torrent", []byte(torrent), "music")
+	if body := rec.Body.String(); body != "Ok." {
+		t.Fatalf("body = %q, want %q", body, "Ok.")
+	}
+	if got := env.qbitInfoHashes(t, sid, ""); len(got) != 1 || got[0] != want {
+		t.Fatalf("hashes = %v, want [%s]", got, want)
+	}
+}
+
+func TestQBitAdd_InfoHashInUseFallsBackToRandomID(t *testing.T) {
+	env := newTestEnv(t)
+	sid := env.loginQBit(t)
+
+	magnet := "magnet:?xt=urn:btih:aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+	for _, category := range []string{"music", "other"} {
+		rec := env.qbitMultipartAdd(t, sid, map[string]string{"urls": magnet, "category": category})
+		if body := rec.Body.String(); body != "Ok." {
+			t.Fatalf("category %s: body = %q, want %q", category, body, "Ok.")
+		}
+	}
+
+	hashes := env.qbitInfoHashes(t, sid, "")
+	if len(hashes) != 2 || hashes[0] == hashes[1] {
+		t.Fatalf("hashes = %v, want two distinct IDs", hashes)
+	}
+	if hashes[0] != "aaaa1111bbbb2222cccc3333dddd4444eeee5555" {
+		t.Errorf("first job hash = %q, want the info-hash", hashes[0])
 	}
 }
 
