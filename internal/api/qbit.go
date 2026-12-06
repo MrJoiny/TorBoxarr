@@ -58,6 +58,10 @@ func (s *Server) handleQBitPreferences(w http.ResponseWriter, r *http.Request) {
 		"save_path":            s.cfg.Data.Completed,
 		"temp_path_enabled":    false,
 		"start_paused_enabled": false,
+		// TorBox resolves magnet links itself. Sonarr, Radarr and Lidarr refuse
+		// magnets without trackers ("Magnet Links without trackers not
+		// supported if DHT is disabled") unless the client reports DHT.
+		"dht": true,
 	})
 }
 
